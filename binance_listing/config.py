@@ -72,6 +72,12 @@ ALPHA_API_URL = os.getenv(
     "https://www.binance.com/bapi/defi/v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list",
 )
 FAPI_EXCHANGE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+# Alpha history (loadhist): when a token joined the list. id_order = min(listingTime, listingTime of any later
+# alphaId) (listingTime is reset for some tokens, see alpha.id_order_listing); listing_time = the API's value.
+ALPHA_BACKFILL_TIMES = ("id_order", "listing_time")
+ALPHA_BACKFILL_TIME = os.getenv("ALPHA_BACKFILL_TIME", "id_order").strip() or "id_order"
+if ALPHA_BACKFILL_TIME not in ALPHA_BACKFILL_TIMES:
+    raise ValueError(f"ALPHA_BACKFILL_TIME 只能是 {ALPHA_BACKFILL_TIMES}，收到 {ALPHA_BACKFILL_TIME!r}")
 
 PROXY_URL = os.getenv("PROXY_URL", "")
 SPOT_QUOTES = parse_quotes(os.getenv("SPOT_QUOTES", ""))

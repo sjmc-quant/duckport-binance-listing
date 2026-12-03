@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -139,6 +140,36 @@ def plan_alpha_changes(
         else:
             still_missing[symbol] = first_miss or slot
     return events, still_missing
+
+
+_ALPHA_ID = re.compile(r"ALPHA_(\d+)$")
+
+
+def id_order_listing(tokens: Iterable) -> list:
+    """Copies of the tokens with listingTime = min(own listingTime, earliest listingTime of any token with a
+    larger alphaId number); tokens without an ALPHA_<n> id keep theirs.
+
+    alphaId numbers are handed out in order (688 tokens, 83 adjacent inversions), but the API's listingTime is
+    later reset for some tokens: MYX (ALPHA_171) says 2025-10-19, while its neighbours list in May 2025 and
+    Binance's MYXUSDT perpetual announcement of 2025-06-18 already calls it an Alpha token. A token with id k
+    existed before every token with a larger id was listed, so the estimate never comes before the token's id
+    was handed out, and is never later than the API's own listingTime.
+    """
+    tokens = list(tokens)
+    numbered = []
+    for index, token in enumerate(tokens):
+        if not isinstance(token, Mapping) or not token.get("listingTime"):
+            continue
+        match = _ALPHA_ID.match(str(token.get("alphaId") or ""))
+        if match:
+            numbered.append((int(match.group(1)), index))
+    out = [dict(token) if isinstance(token, Mapping) else token for token in tokens]
+    earliest = None
+    for _, index in sorted(numbered, reverse=True):
+        own = int(tokens[index]["listingTime"])
+        earliest = own if earliest is None else min(earliest, own)
+        out[index]["listingTime"] = earliest
+    return out
 
 
 @dataclass(frozen=True)

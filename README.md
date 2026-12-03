@@ -95,7 +95,11 @@ sudo duckport start <实例>
 
 历史重建（`sudo duckport loadhist <实例>`，几秒）：
 
-- 今天接口里的每个代币按上面的口径对到今天在交易的永续，写一行 `state = 1`，`event_time` = `listingTime`，`known_at` = 之后的第一个采样点。
+- 今天接口里的每个代币按上面的口径对到今天在交易的永续，写一行 `state = 1`，`event_time` = 上名单时间，`known_at` = 之后的第一个采样点。
+  上名单时间默认（`ALPHA_BACKFILL_TIME=id_order`）取 `min(listingTime, 任一 alphaId 编号更大的代币的 listingTime)`：
+  alphaId 编号按收录顺序发（688 个代币里相邻倒序只有 83 处），但接口的 listingTime 对一部分代币会被改晚，例如 MYX（ALPHA_171）
+  接口写 2025-10-19，编号相邻的代币都在 2025-05 上线，币安 2025-06-18 上线 MYXUSDT 永续的公告里已称它是 Alpha 代币。
+  这样估出的时间不早于这个编号发出的时刻，也不晚于接口的 listingTime。`ALPHA_BACKFILL_TIME=listing_time` 直接用接口的值。
   还没到 `listingTime`（预告上线）的代币记在本次重建的采样点上，所以重建完的名单与今天的名单逐个相同。
 - 对不上今天在交易的永续的代币，再按同样的顺序去对 fapi `exchangeInfo` 里已停止交易（`SETTLING` 等）的 crypto 永续：
   `listingTime` 早于 `deliveryDate` 的，写 `state = 1`（`listingTime`）和 `state = 2`（`deliveryDate` 之后的第二个采样点，同实盘两次确认）。
@@ -119,6 +123,7 @@ sudo duckport start binance-alpha
 | `PROXY_URL` | 空 | HTTP 代理 |
 | `LISTING_MARKET` | `spot` | 记哪种名单：`spot`（表 `binance_listing`）或 `bsc_alpha`（表 `binance_alpha`） |
 | `ALPHA_API_URL` | 币安 Alpha 名单接口 | 仅 `bsc_alpha` 用 |
+| `ALPHA_BACKFILL_TIME` | `id_order` | 历史重建的上名单时间：`id_order` 或 `listing_time`（见上） |
 | `SPOT_QUOTES` | 空 | 算“有现货”的计价资产，逗号分隔；空 = 任意 |
 | `SAMPLE_OFFSET_SECONDS` | `150` | 采样点相对 5 分钟整点的偏移，1–209：采样最多晚 90 秒写完，这段时间不能跨过 5 分钟收盘 |
 | `WATERMARK_MAX_LAG_SECONDS` | `900` | 水位超时阈值 |

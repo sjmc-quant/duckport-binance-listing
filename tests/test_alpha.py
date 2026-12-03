@@ -4,6 +4,7 @@ import pytest
 
 from binance_listing.alpha import (
     AlphaApiError,
+    id_order_listing,
     Member,
     alpha_history,
     match_perp,
@@ -227,6 +228,18 @@ def test_history_today_equals_live_members():
     for event in events:
         final[event.symbol] = event.state
     assert {s for s, state in final.items() if state == 1} == set(members(tokens, perps)) == perps
+
+
+def test_id_order_listing_moves_a_reset_listing_time_back_to_its_id_neighbours():
+    tokens = [token("A", dt(2025, 5, 1), alpha_id="ALPHA_10"),
+              token("B", dt(2025, 10, 19), alpha_id="ALPHA_11"),    # reset later
+              token("C", dt(2025, 5, 8), alpha_id="ALPHA_12"),
+              token("D", dt(2025, 5, 3), alpha_id="ALPHA_9"),       # a larger id listed before it: 05-01
+              token("E", dt(2025, 1, 1), alpha_id="NOT_NUMBERED")]
+    got = {t["symbol"]: t["listingTime"] for t in id_order_listing(tokens)}
+    assert got == {"A": to_ms(dt(2025, 5, 1)), "B": to_ms(dt(2025, 5, 8)), "C": to_ms(dt(2025, 5, 8)),
+                   "D": to_ms(dt(2025, 5, 1)), "E": to_ms(dt(2025, 1, 1))}
+    assert tokens[1]["listingTime"] == to_ms(dt(2025, 10, 19))      # input not changed
 
 
 def test_rebuild_after_live_keeps_the_live_timeline(alpha_db):

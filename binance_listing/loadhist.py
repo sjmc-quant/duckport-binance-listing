@@ -30,9 +30,10 @@ from typing import Optional
 os.environ["TZ"] = "UTC"
 time.tzset()
 
-from binance_listing.alpha import AlphaApi, alpha_history, members, settled_perps  # noqa: E402
+from binance_listing.alpha import AlphaApi, alpha_history, id_order_listing, members, settled_perps  # noqa: E402
 from binance_listing.config import (  # noqa: E402
     ALPHA_API_URL,
+    ALPHA_BACKFILL_TIME,
     DUCKPORT_ADDR,
     DUCKPORT_SCHEMA,
     FAPI_EXCHANGE_INFO_URL,
@@ -198,7 +199,11 @@ def rebuild_alpha(client: DuckportClient, dry_run: bool) -> None:
     tokens = api.tokens()
     settled = settled_perps(api.exchange_info(FAPI_EXCHANGE_INFO_URL), utcnow())
     observed = client.read_last_states(live_since) if live_since else {}
-    events = alpha_history(tokens, perps, settled, SAMPLE_OFFSET_SECONDS, before, clamp_to)
+    history_tokens = id_order_listing(tokens) if ALPHA_BACKFILL_TIME == "id_order" else tokens
+    moved = sum(1 for old, new in zip(tokens, history_tokens)
+                if isinstance(old, dict) and old.get("listingTime") != new.get("listingTime"))
+    logger.info("上名单时间口径 %s：%s 个代币的时间早于接口 listingTime", ALPHA_BACKFILL_TIME, moved)
+    events = alpha_history(history_tokens, perps, settled, SAMPLE_OFFSET_SECONDS, before, clamp_to)
     anchors = boundary_anchors(events, observed, live_since, market=client.market) if live_since else []
     if anchors:
         logger.warning("重建后的历史在实盘开始时（%s）与实盘当时看到的不同，%s 个合约在该时刻补一行保持实盘不变: %s",
