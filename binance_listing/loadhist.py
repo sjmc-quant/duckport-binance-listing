@@ -8,6 +8,10 @@ first live sample.
 
     loadhist             rebuild
     loadhist --dry-run   compute and print, write nothing
+
+With LISTING_MARKET=bsc_alpha the instance keeps the Alpha BSC list (data.binance_alpha) instead: the
+history is today's Alpha token list (one listing per perpetual at the token's listingTime) plus the
+delisted perpetuals from fapi exchangeInfo (leaving at their deliveryDate); see binance_listing/alpha.py.
 """
 
 from __future__ import annotations
@@ -20,14 +24,19 @@ import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Optional
 
 os.environ["TZ"] = "UTC"
 time.tzset()
 
+from binance_listing.alpha import AlphaApi, alpha_history, members, settled_perps  # noqa: E402
 from binance_listing.config import (  # noqa: E402
+    ALPHA_API_URL,
     DUCKPORT_ADDR,
     DUCKPORT_SCHEMA,
+    FAPI_EXCHANGE_INFO_URL,
+    LISTING_MARKET,
     PROXY_URL,
     SAMPLE_OFFSET_SECONDS,
     SPOT_QUOTES,
@@ -167,6 +176,51 @@ def build_events(api: SpotApi, perps: dict[str, str], before) -> tuple[list[Even
     return events, stats
 
 
+def rebuild_alpha(client: DuckportClient, dry_run: bool) -> None:
+    """Rebuild the backfill rows of data.binance_alpha (LISTING_MARKET=bsc_alpha)."""
+    try:
+        live_since = client.read_live_since()
+    except Exception:
+        live_since = None
+    now_slot = sample_at_or_before(utcnow(), SAMPLE_OFFSET_SECONDS)
+    # Before any live sample the history runs up to and including now_slot (the watermark it sets);
+    # after, it stops before live_since and live keeps the rest.
+    before = live_since or now_slot + timedelta(seconds=300)
+    clamp_to = None if live_since else now_slot
+    logger.info("重建 Alpha 名单 %s 之前的历史（%s）", before,
+                "实盘第一次采样" if live_since else "还没有实盘采样，到当前采样点为止")
+
+    perps = client.read_alpha_perps()
+    if not perps:
+        logger.error("exginfo 里没有 crypto usdt_perp 合约（K 线采集插件没在跑？），不重建")
+        sys.exit(1)
+    api = AlphaApi(ALPHA_API_URL, proxy=PROXY_URL)
+    tokens = api.tokens()
+    settled = settled_perps(api.exchange_info(FAPI_EXCHANGE_INFO_URL), utcnow())
+    observed = client.read_last_states(live_since) if live_since else {}
+    events = alpha_history(tokens, perps, settled, SAMPLE_OFFSET_SECONDS, before, clamp_to)
+    anchors = boundary_anchors(events, observed, live_since, market=client.market) if live_since else []
+    if anchors:
+        logger.warning("重建后的历史在实盘开始时（%s）与实盘当时看到的不同，%s 个合约在该时刻补一行保持实盘不变: %s",
+                       live_since, len(anchors), " ".join(f"{a.symbol}={a.state}" for a in anchors))
+    today = members(tokens, perps)
+    final: dict[str, int] = {}
+    for event in events:
+        final[event.symbol] = event.state
+    logger.info("Alpha 代币 %s 个，今天的名单 %s 个合约；事件 %s 行（其中已下架合约 %s 个）；截止时在名单上 %s 个",
+                len(tokens), len(today), len(events), len(set(final) - set(today)),
+                sum(1 for state in final.values() if state == 1))
+    if dry_run:
+        for event in events[-15:]:
+            print(event)
+        for anchor in anchors:
+            print("anchor", anchor)
+        logger.info("dry-run：没有写入")
+        return
+    client.replace_backfill(events + anchors, clamp_to)
+    logger.info("已写入 %s 行 backfill（含实盘起点补行 %s）", len(events) + len(anchors), len(anchors))
+
+
 def main() -> None:
     setup_logging()
     args = sys.argv[1:]
@@ -180,6 +234,9 @@ def main() -> None:
         client.ping()
         if not dry_run:
             client.init_schema()
+        if LISTING_MARKET == "bsc_alpha":
+            rebuild_alpha(client, dry_run)
+            return
         try:
             live_since = client.read_live_since()
         except Exception:

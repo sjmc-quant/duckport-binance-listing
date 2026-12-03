@@ -156,6 +156,7 @@ def boundary_anchors(
     events: Iterable[Event],
     observed: Mapping[str, LastState],
     live_since: datetime,
+    market: str = MARKET_SPOT,
 ) -> list[Event]:
     """Rows at live_since that keep the live timeline as it was when the history under it is rebuilt.
 
@@ -189,7 +190,7 @@ def boundary_anchors(
             want = STATE_DELISTED
         venue = seen.venue_symbol if seen is not None else rebuilt.venue_symbol
         event_time = seen.event_time if seen is not None else None
-        anchors.append(Event(live_since, event_time, MARKET_SPOT, symbol, venue, want, SOURCE_BACKFILL))
+        anchors.append(Event(live_since, event_time, market, symbol, venue, want, SOURCE_BACKFILL))
     return anchors
 
 

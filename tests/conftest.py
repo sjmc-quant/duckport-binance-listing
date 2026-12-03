@@ -11,9 +11,9 @@ from binance_listing.duckport_client import DuckportClient
 
 
 class LocalDuckport(DuckportClient):
-    def __init__(self):
+    def __init__(self, market="spot"):
         self.schema = "data"
-        self.target = "data.binance_listing"
+        self.set_market(market)
         self.ingestor = "test"
         self.max_lag_seconds = 900
         self.con = duckdb.connect(":memory:")
@@ -25,8 +25,8 @@ class LocalDuckport(DuckportClient):
             "duck_time TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
         self.con.execute(
-            "CREATE TABLE data.exginfo (market VARCHAR, symbol VARCHAR, base_asset VARCHAR, "
-            "contract_type VARCHAR)"
+            "CREATE TABLE data.exginfo (market VARCHAR, symbol VARCHAR, status VARCHAR, base_asset VARCHAR, "
+            "contract_type VARCHAR, underlying_type VARCHAR)"
         )
 
     def close(self):
@@ -63,23 +63,40 @@ class LocalDuckport(DuckportClient):
     def set_perps(self, perps, tradfi=None):
         self.con.execute("DELETE FROM data.exginfo")
         for symbol, base in perps.items():
-            self.con.execute("INSERT INTO data.exginfo VALUES ('usdt_perp', ?, ?, 'PERPETUAL')", [symbol, base])
+            self.con.execute("INSERT INTO data.exginfo VALUES ('usdt_perp', ?, 'TRADING', ?, 'PERPETUAL', 'COIN')",
+                             [symbol, base])
         for symbol, base in (tradfi or {}).items():
-            self.con.execute("INSERT INTO data.exginfo VALUES ('usdt_perp', ?, ?, 'TRADIFI_PERPETUAL')", [symbol, base])
+            self.con.execute("INSERT INTO data.exginfo VALUES ('usdt_perp', ?, 'TRADING', ?, 'TRADIFI_PERPETUAL', 'EQUITY')",
+                             [symbol, base])
+
+    def set_exginfo(self, rows):
+        """rows: [(symbol, contract_type, underlying_type)], all TRADING usdt_perp."""
+        self.con.execute("DELETE FROM data.exginfo")
+        for symbol, contract, underlying in rows:
+            self.con.execute("INSERT INTO data.exginfo VALUES ('usdt_perp', ?, 'TRADING', ?, ?, ?)",
+                             [symbol, symbol[:-4], contract, underlying])
 
     def rows(self):
         return self.query(
             "SELECT known_at, event_time, market, symbol, venue_symbol, state, source "
-            "FROM data.binance_listing ORDER BY known_at, symbol"
+            f"FROM {self.target} ORDER BY known_at, symbol"
         )
 
     def duck_time(self):
-        return self.query("SELECT duck_time FROM data.watermark WHERE table_name = 'binance_listing'")[0]["duck_time"]
+        return self.query(f"SELECT duck_time FROM data.watermark WHERE table_name = '{self.table}'")[0]["duck_time"]
 
 
 @pytest.fixture
 def db():
     client = LocalDuckport()
+    client.init_schema()
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def alpha_db():
+    client = LocalDuckport("bsc_alpha")
     client.init_schema()
     yield client
     client.close()
