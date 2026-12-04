@@ -1,6 +1,7 @@
 # duckport-binance-listing
 
 把“币安 USDT 永续合约对应的币有没有现货”记成一张事件表 `data.binance_listing`，供回测和实盘按时间对齐使用。只在状态变化时写一行。
+另装一个 `LISTING_MARKET=bsc_alpha` 的实例，用同样的表结构记币安 Alpha BSC 名单（`data.binance_alpha`，见下文）。
 
 需要 duckport-server ≥ 1.2.0，并且同一台机器上有 binance-ingestor 在写 `data.exginfo`（合约名单从那里读）。
 
@@ -67,11 +68,62 @@ sudo duckport start <实例>
 - 同一个币换交易对：新交易对在“实盘确认下架的那次采样”（最后一根 K 线后第二个采样点）之前开盘，就算没断，和实盘一样不写下架。
 - 直接运行 `loadhist --dry-run` 只计算并打印，不写入。
 
+## Alpha BSC 名单（`LISTING_MARKET=bsc_alpha`，表 `data.binance_alpha`）
+
+同一个插件另装一个实例，记“哪些 USDT 永续在币安 Alpha 的 BSC 名单上”，替代 aeglos 里定时改写因子文件的
+`scripts/n_bscalpha_alphadata_updater.py`。一个实例只记一种名单；Alpha 名单单独一张表，有自己的水位、
+`live_since`（`binance_alpha:live_since`）和 backfill 行，Alpha 接口出问题不影响现货那张表，反之亦然。
+
+表结构与上面相同，含义：
+
+| 列 | 含义 |
+|---|---|
+| `market` | `bsc_alpha` |
+| `symbol` | 名单上的 USDT 永续，如 `1000CHEEMSUSDT` |
+| `venue_symbol` | 让它上名单的 Alpha 代币的 `alphaId`（如 `ALPHA_1287`；空时用合约地址）。几个代币对上同一个永续时取 listingTime 最早的 |
+| `state` | `1` 在名单上，`2` 不在了（代币从接口消失，或永续停止交易）。没有行 = 从没在名单上 |
+| `event_time` | 上名单：代币的 Alpha `listingTime`；离开：第一次没采到的采样时刻（历史重建里是永续的 `deliveryDate`） |
+
+名单口径（与原 updater 的 `bscalpha_alphadata` 完全相同）：Alpha 接口 `wallet-direct/buw/wallet/cex/alpha/all/token/list`
+里 `chainName == "BSC"`、不是股票代币（`stockState`）、`listingTime` 非空的代币，按名字对到**正在交易的 crypto USDT 永续**
+（`data.exginfo` 里 `underlying_type` 为 `COIN` / `INDEX` / 空；TradFi 和 PREMARKET 不算）：先试大写名，再试 `1000` / `1000000` / `1M`
+前缀，最后试“名字 + 合约地址末 3 位”。`offline`、`fullyDelisted` 的代币只要还在接口里就仍算在名单上。
+
+实盘采样：与现货同一个 5 分钟网格（`hh:02:30`……），每次拉一次 Alpha 名单（约 170 KB，不计币安 API 权重），与表里每个永续的
+最后一行比较：新上名单立刻写；离开要连续两次采样都不在才写。以下情况整次跳过、不推进水位：Alpha 名单拉不到或 `code != 000000`；
+一个永续都对不上；原来在名单上的永续里还在的不到 80%；`data.exginfo` 里没有 crypto 永续；采样时刻过去 90 秒还没写完。
+
+历史重建（`sudo duckport loadhist <实例>`，几秒）：
+
+- 今天接口里的每个代币按上面的口径对到今天在交易的永续，写一行 `state = 1`，`event_time` = 上名单时间，`known_at` = 之后的第一个采样点。
+  上名单时间默认（`ALPHA_BACKFILL_TIME=id_order`）取 `min(listingTime, 任一 alphaId 编号更大的代币的 listingTime)`：
+  alphaId 编号按收录顺序发（688 个代币里相邻倒序只有 83 处），但接口的 listingTime 对一部分代币会被改晚，例如 MYX（ALPHA_171）
+  接口写 2025-10-19，编号相邻的代币都在 2025-05 上线，币安 2025-06-18 上线 MYXUSDT 永续的公告里已称它是 Alpha 代币。
+  这样估出的时间不早于这个编号发出的时刻，也不晚于接口的 listingTime。`ALPHA_BACKFILL_TIME=listing_time` 直接用接口的值。
+  还没到 `listingTime`（预告上线）的代币记在本次重建的采样点上，所以重建完的名单与今天的名单逐个相同。
+- 对不上今天在交易的永续的代币，再按同样的顺序去对 fapi `exchangeInfo` 里已停止交易（`SETTLING` 等）的 crypto 永续：
+  `listingTime` 早于 `deliveryDate` 的，写 `state = 1`（`listingTime`）和 `state = 2`（`deliveryDate` 之后的第二个采样点，同实盘两次确认）。
+  这样已下架的永续在它还在交易、又在名单上的那段时间也在名单上，回测不会只剩活下来的币。
+- 看不到的：已经从接口消失的代币、代币第一次出现在接口里的时间（只能用 `listingTime`）。
+- 可以反复跑；实盘开始后再跑只重建 `live_since` 之前的历史，规则与现货相同（不同处在 `live_since` 补一行）。
+
+装第二个实例：
+
+```bash
+sudo duckport install binance-listing          # 实例名填 binance-alpha，SPOT_QUOTES 留空，PROXY_URL 按本机
+echo 'LISTING_MARKET=bsc_alpha' | sudo tee -a /opt/duckport/ingestors/binance-alpha/config.env
+sudo duckport loadhist binance-alpha
+sudo duckport start binance-alpha
+```
+
 ## 配置
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PROXY_URL` | 空 | HTTP 代理 |
+| `LISTING_MARKET` | `spot` | 记哪种名单：`spot`（表 `binance_listing`）或 `bsc_alpha`（表 `binance_alpha`） |
+| `ALPHA_API_URL` | 币安 Alpha 名单接口 | 仅 `bsc_alpha` 用 |
+| `ALPHA_BACKFILL_TIME` | `id_order` | 历史重建的上名单时间：`id_order` 或 `listing_time`（见上） |
 | `SPOT_QUOTES` | 空 | 算“有现货”的计价资产，逗号分隔；空 = 任意 |
 | `SAMPLE_OFFSET_SECONDS` | `150` | 采样点相对 5 分钟整点的偏移，1–209：采样最多晚 90 秒写完，这段时间不能跨过 5 分钟收盘 |
 | `WATERMARK_MAX_LAG_SECONDS` | `900` | 水位超时阈值 |

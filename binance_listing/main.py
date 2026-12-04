@@ -11,11 +11,13 @@ time.tzset()
 from binance_listing.config import (  # noqa: E402
     DUCKPORT_ADDR,
     DUCKPORT_SCHEMA,
+    LISTING_MARKET,
     PROXY_URL,
     SAMPLE_OFFSET_SECONDS,
     SPOT_QUOTES,
     setup_logging,
 )
+from binance_listing.alpha_jobs import AlphaJobs  # noqa: E402
 from binance_listing.data_jobs import ListingJobs  # noqa: E402
 from binance_listing.duckport_client import DuckportClient  # noqa: E402
 
@@ -24,14 +26,15 @@ def main() -> None:
     setup_logging()
     logger = logging.getLogger(__name__)
     logger.info(
-        "Binance listing starting offset=%ss quotes=%s proxy=%s",
+        "Binance listing starting market=%s offset=%ss quotes=%s proxy=%s",
+        LISTING_MARKET,
         SAMPLE_OFFSET_SECONDS,
         ",".join(sorted(SPOT_QUOTES)) or "any",
         "on" if PROXY_URL else "off",
     )
 
     client = DuckportClient(addr=DUCKPORT_ADDR, schema=DUCKPORT_SCHEMA)
-    jobs: ListingJobs | None = None
+    jobs: ListingJobs | AlphaJobs | None = None
 
     def signal_handler(signum, frame):
         logger.info("Received exit signal, shutting down...")
@@ -53,8 +56,8 @@ def main() -> None:
 
     client.init_schema()
     if not client.read_last_states():
-        logger.warning("表里还没有历史。先跑 duckport loadhist，否则现有现货都会记成刚刚才知道")
-    jobs = ListingJobs(client)
+        logger.warning("%s 里还没有历史。先跑 duckport loadhist，否则现有的都会记成刚刚才知道", client.target)
+    jobs = AlphaJobs(client) if LISTING_MARKET == "bsc_alpha" else ListingJobs(client)
 
     try:
         signal.pause()

@@ -12,8 +12,8 @@ from typing import Optional
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from binance_listing.config import TABLE_NAME, WATERMARK_MAX_LAG_SECONDS
-from binance_listing.events import COLUMNS, MARKET_SPOT, SOURCE_BACKFILL, Event, LastState
+from binance_listing.config import LISTING_MARKET, MARKET_TABLES, WATERMARK_MAX_LAG_SECONDS
+from binance_listing.events import COLUMNS, SOURCE_BACKFILL, Event, LastState
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +43,12 @@ ARROW_SCHEMA = pa.schema(
     ]
 )
 DEDUP_KEY = ("market", "symbol", "known_at")
-STAGING = f"_staging_{TABLE_NAME}"
-LIVE_SINCE_KEY = f"{TABLE_NAME}:live_since"
 _TS = "%Y-%m-%d %H:%M:%S"
 # exginfo.contract_type of a TradFi perpetual (stock, commodity, FX): never a spot coin.
 TRADFI_CONTRACT = "TRADIFI_PERPETUAL"
+# exginfo.underlying_type that counts as crypto for the Alpha list (the rule of the aeglos updater this
+# replaces): any other value that is set (EQUITY, COMMODITY, PREMARKET, ...) is not matched.
+CRYPTO_UNDERLYING = frozenset({"COIN", "INDEX"})
 
 
 def events_to_arrow(events: list[Event]) -> pa.Table:
@@ -79,14 +80,23 @@ class DuckportClient:
         ("grpc.http2.max_pings_without_data", 0),
     ]
 
-    def __init__(self, addr: str = "localhost:50051", schema: str = "data"):
+    def __init__(self, addr: str = "localhost:50051", schema: str = "data", market: str = LISTING_MARKET):
         self.location = addr if addr.startswith("grpc") else f"grpc://{addr}"
         self.schema = schema
-        self.target = f"{schema}.{TABLE_NAME}"
+        self.set_market(market)
         self.ingestor = os.getenv("INGESTOR_NAME") or os.getenv("INGESTOR_EXEC") or self.WRITER
         self.max_lag_seconds = WATERMARK_MAX_LAG_SECONDS
         self.client = self._connect()
         logger.info("DuckportClient connected: %s, schema=%s", self.location, schema)
+
+    def set_market(self, market: str) -> None:
+        """Which list this client reads and writes: one table per market, each with its own watermark,
+        live_since and backfill rows."""
+        self.market = market
+        self.table = MARKET_TABLES[market]
+        self.target = f"{self.schema}.{self.table}"
+        self.staging = f"_staging_{self.table}"
+        self.live_since_key = f"{self.table}:live_since"
 
     @staticmethod
     def _sql_str(value: str) -> str:
@@ -158,19 +168,19 @@ class DuckportClient:
         self.execute_transaction(
             [
                 f"CREATE TABLE IF NOT EXISTS {self.target} ({COL_DEFS})",
-                f"CREATE TABLE IF NOT EXISTS {STAGING} ({COL_DEFS})",
+                f"CREATE TABLE IF NOT EXISTS {self.staging} ({COL_DEFS})",
                 f"INSERT OR REPLACE INTO {s}.config_dict (key, value) "
-                f"VALUES ('write_mode:{TABLE_NAME}', 'anti_join')",
+                f"VALUES ('write_mode:{self.table}', 'anti_join')",
                 f"INSERT INTO {s}.watermark "
                 f"(table_name, ingestor, max_lag_seconds, time_column, start_time, duck_time, updated_at) "
-                f"VALUES ('{TABLE_NAME}', {self._sql_str(self.ingestor)}, {self.max_lag_seconds}, "
+                f"VALUES ('{self.table}', {self._sql_str(self.ingestor)}, {self.max_lag_seconds}, "
                 f"'known_at', NULL, NULL, CURRENT_TIMESTAMP) "
                 f"ON CONFLICT (table_name) DO UPDATE SET "
                 f"ingestor = excluded.ingestor, max_lag_seconds = excluded.max_lag_seconds, "
                 f"time_column = excluded.time_column",
             ]
         )
-        logger.info("Schema '%s' initialised for %s", s, TABLE_NAME)
+        logger.info("Schema '%s' initialised for %s", s, self.table)
         try:
             self.execute_transaction([self._spec_sql()])
         except Exception as exc:
@@ -198,7 +208,7 @@ class DuckportClient:
         return (
             f"INSERT OR REPLACE INTO {self.schema}.table_specs (table_name, writer, writer_version, kind, "
             f"time_column, period_seconds, dedup_key, write_mode, columns, column_defaults, string_checks, "
-            f"legacy_columns, updated_at) VALUES ('{TABLE_NAME}', '{self.WRITER}', {self._sql_str(version)}, "
+            f"legacy_columns, updated_at) VALUES ('{self.table}', '{self.WRITER}', {self._sql_str(version)}, "
             f"'append', 'known_at', NULL, {strings(DEDUP_KEY)}, 'anti_join', {doc(COLUMN_TYPES)}, "
             f"{doc({})}, {doc(checks)}, {strings([])}, CURRENT_TIMESTAMP)"
         )
@@ -227,6 +237,22 @@ class DuckportClient:
             if row["symbol"] and row["contract_type"] == TRADFI_CONTRACT
         }
 
+    def read_alpha_perps(self) -> set[str]:
+        """USDT perpetuals trading now that an Alpha token can stand for: underlying COIN / INDEX (or not set).
+
+        TradFi contracts are left out, so an Alpha token named like a stock (KO, BOT) is not matched to it.
+        """
+        rows = self.query(
+            f"SELECT symbol, status, underlying_type FROM {self.schema}.exginfo WHERE market = 'usdt_perp'"
+        )
+        return {
+            row["symbol"]
+            for row in rows
+            if row["symbol"] and row["symbol"].endswith("USDT")
+            and (row["status"] or "TRADING") == "TRADING"
+            and (not row["underlying_type"] or row["underlying_type"] in CRYPTO_UNDERLYING)
+        }
+
     def read_last_states(self, at: Optional[datetime] = None) -> dict[str, LastState]:
         """perpetual symbol -> its last row; with `at`, its last row with known_at <= at."""
         upto = f" AND known_at <= TIMESTAMP '{at.strftime(_TS)}'" if at is not None else ""
@@ -234,7 +260,7 @@ class DuckportClient:
             f"SELECT symbol, state, venue_symbol, event_time, source, known_at FROM ("
             f"SELECT symbol, state, venue_symbol, event_time, source, known_at, "
             f"row_number() OVER (PARTITION BY symbol ORDER BY known_at DESC) AS rn "
-            f"FROM {self.target} WHERE market = '{MARKET_SPOT}'{upto}) WHERE rn = 1"
+            f"FROM {self.target} WHERE market = {self._sql_str(self.market)}{upto}) WHERE rn = 1"
         )
         return {
             row["symbol"]: LastState(int(row["state"]), row["venue_symbol"], row["event_time"], row["source"],
@@ -244,7 +270,7 @@ class DuckportClient:
 
     def read_live_since(self) -> Optional[datetime]:
         rows = self.query(
-            f"SELECT value FROM {self.schema}.config_dict WHERE key = '{LIVE_SINCE_KEY}'"
+            f"SELECT value FROM {self.schema}.config_dict WHERE key = '{self.live_since_key}'"
         )
         if not rows or not rows[0]["value"]:
             return None
@@ -257,7 +283,7 @@ class DuckportClient:
         return (
             f"INSERT INTO {self.schema}.watermark "
             f"(table_name, ingestor, max_lag_seconds, time_column, start_time, duck_time, updated_at) "
-            f"VALUES ('{TABLE_NAME}', {self._sql_str(self.ingestor)}, {self.max_lag_seconds}, "
+            f"VALUES ('{self.table}', {self._sql_str(self.ingestor)}, {self.max_lag_seconds}, "
             f"'known_at', NULL, TIMESTAMP '{duck_time.strftime(_TS)}', CURRENT_TIMESTAMP) "
             f"ON CONFLICT (table_name) DO UPDATE SET "
             f"ingestor = excluded.ingestor, max_lag_seconds = excluded.max_lag_seconds, "
@@ -267,12 +293,12 @@ class DuckportClient:
 
     def _stage(self, events: list[Event]) -> list[str]:
         """Put events in staging; return the statements that merge them."""
-        self.execute(f"TRUNCATE {STAGING}")
+        self.execute(f"TRUNCATE {self.staging}")
         if not events:
             return []
-        self.append("main", STAGING, events_to_arrow(events))
+        self.append("main", self.staging, events_to_arrow(events))
         times = [event.known_at for event in events]
-        return [insert_sql(self.target, STAGING, min(times), max(times))]
+        return [insert_sql(self.target, self.staging, min(times), max(times))]
 
     def write_sample(self, events: list[Event], slot: datetime) -> None:
         """One live sample: its events (possibly none) and the watermark, atomically."""
@@ -280,8 +306,8 @@ class DuckportClient:
         statements += [
             self._watermark_sql(slot),
             f"INSERT INTO {self.schema}.config_dict (key, value) "
-            f"VALUES ('{LIVE_SINCE_KEY}', '{slot.strftime(_TS)}') ON CONFLICT (key) DO NOTHING",
-            f"TRUNCATE {STAGING}",
+            f"VALUES ('{self.live_since_key}', '{slot.strftime(_TS)}') ON CONFLICT (key) DO NOTHING",
+            f"TRUNCATE {self.staging}",
         ]
         self.execute_transaction(statements)
 
@@ -291,5 +317,5 @@ class DuckportClient:
         statements = [f"DELETE FROM {self.target} WHERE source = '{SOURCE_BACKFILL}'"] + merge
         if duck_time is not None:
             statements.append(self._watermark_sql(duck_time))
-        statements.append(f"TRUNCATE {STAGING}")
+        statements.append(f"TRUNCATE {self.staging}")
         self.execute_transaction(statements)

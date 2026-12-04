@@ -50,9 +50,34 @@ def setup_logging() -> None:
     )
 
 
+# 记哪一种名单，每种一张表（各有水位、live_since、backfill）。一个实例只记一种：
+#   spot       现货上架状态 -> data.binance_listing（默认，原有行为）
+#   bsc_alpha  币安 Alpha BSC 名单 -> data.binance_alpha
+MARKET_TABLES = {"spot": "binance_listing", "bsc_alpha": "binance_alpha"}
+
+
+def parse_market(raw: str) -> str:
+    market = raw.strip() or "spot"
+    if market not in MARKET_TABLES:
+        raise ValueError(f"LISTING_MARKET 只能是 {sorted(MARKET_TABLES)}，收到 {raw!r}")
+    return market
+
+
 DUCKPORT_ADDR = _derive_duckport_addr()
 DUCKPORT_SCHEMA = "data"
-TABLE_NAME = "binance_listing"
+LISTING_MARKET = parse_market(os.getenv("LISTING_MARKET", "spot"))
+TABLE_NAME = MARKET_TABLES[LISTING_MARKET]
+ALPHA_API_URL = os.getenv(
+    "ALPHA_API_URL",
+    "https://www.binance.com/bapi/defi/v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list",
+)
+FAPI_EXCHANGE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+# Alpha history (loadhist): when a token joined the list. id_order = min(listingTime, listingTime of any later
+# alphaId) (listingTime is reset for some tokens, see alpha.id_order_listing); listing_time = the API's value.
+ALPHA_BACKFILL_TIMES = ("id_order", "listing_time")
+ALPHA_BACKFILL_TIME = os.getenv("ALPHA_BACKFILL_TIME", "id_order").strip() or "id_order"
+if ALPHA_BACKFILL_TIME not in ALPHA_BACKFILL_TIMES:
+    raise ValueError(f"ALPHA_BACKFILL_TIME 只能是 {ALPHA_BACKFILL_TIMES}，收到 {ALPHA_BACKFILL_TIME!r}")
 
 PROXY_URL = os.getenv("PROXY_URL", "")
 SPOT_QUOTES = parse_quotes(os.getenv("SPOT_QUOTES", ""))
